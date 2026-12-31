@@ -6,6 +6,11 @@ workflow publishes it as the GitHub release notes for the version's tag.
 
 ## [Unreleased]
 
+- Hardened OAuth1 token requests: `oauth_callback` and `oauth_verifier` are now sent in the
+  signed `Authorization` header, `oauth1_request_token` requires `oauth_callback_confirmed=true`
+  and non-empty tokens, native targets disable redirects and enforce a 30-second timeout, and
+  raw response bodies are omitted from error messages.
+
 ## [0.11.0] - 2026-11-27
 
 - **Breaking:** replaced the unmaintained `chrono` crate with `jiff`. Every date/time field
