@@ -82,7 +82,7 @@ impl Client {
         &self,
         url: &str,
         params: Option<&ApiParams<'_>>,
-    ) -> Result<impl Stream<Item = Result<Bytes, SmugMugError>>, SmugMugError> {
+    ) -> Result<impl Stream<Item = Result<Bytes, SmugMugError>> + use<>, SmugMugError> {
         self.inner.get_binary_stream(url, params).await
     }
 
@@ -225,7 +225,7 @@ impl ClientRef {
         &self,
         url: &str,
         params: Option<&ApiParams<'_>>,
-    ) -> Result<impl Stream<Item = Result<Bytes, SmugMugError>>, SmugMugError> {
+    ) -> Result<impl Stream<Item = Result<Bytes, SmugMugError>> + use<>, SmugMugError> {
         let resp = self.send_binary_get(url, params).await?;
         Ok(resp.bytes_stream().map_err(SmugMugError::from))
     }
@@ -704,5 +704,18 @@ mod tests {
                 ("_verbosity".to_string(), "1".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn binary_stream_does_not_borrow_inputs() {
+        async fn open_stream(
+            client: Client,
+        ) -> Result<impl Stream<Item = Result<Bytes, SmugMugError>> + 'static, SmugMugError>
+        {
+            let url = String::from("https://api.smugmug.com/archive.jpg");
+            let params = [("_verbosity", "1")];
+            client.get_binary_stream(&url, Some(&params)).await
+        }
+        let _ = open_stream;
     }
 }
