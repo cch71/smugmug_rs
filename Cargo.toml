@@ -24,7 +24,7 @@ readme = "README.md"
 crate-type = ["cdylib", "rlib"] # WASM and Rust
 
 [dependencies]
-reqwest = { version = "0.13", features = ["json"] }
+reqwest = { version = "0.13", features = ["json", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
 thiserror = "2"
@@ -38,10 +38,14 @@ num_enum = "0.7"
 bytes = "1"
 log = "0.4"
 hmac = "0.13"
+md5 = "0.8"
 sha1 = "0.11"
 base64 = "0.23"
 rand = { version = "0.10" }
 urlencoding = "2.1"
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+tokio = { version = "1", features = ["io-util"] }
 
 # The browser (WASM) target has no clock or random source in `std`, so get them from JavaScript:
 # getrandom for rand, and jiff for `Timestamp::now()` (which panics there without `js`)
@@ -56,12 +60,11 @@ wasm-bindgen-test = "0.3"
 dotenvy = "0.15"
 serde_json = "1"
 anyhow = "1"
-md5 = "0.8"
 env_logger = "0.11"
 
 # The live API tests and examples use a multi-threaded runtime, which tokio doesn't support on WASM
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dev-dependencies]
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net"] }
 
 
 [build-dependencies]

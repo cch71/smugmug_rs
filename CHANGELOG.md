@@ -6,6 +6,12 @@ workflow publishes it as the GitHub release notes for the version's tag.
 
 ## [Unreleased]
 
+- Added `Client::get_binary_stream`, `DownloadedArchive`, `Image::download_archive_to_writer`
+  and `Image::download_archive_to_writer_with_client` for streamed archive downloads that verify
+  `ArchivedSize` and `ArchivedMD5` and require a 2xx HTTP response.
+- **Breaking:** added `ChecksumMismatch` and `SizeMismatch` variants to `SmugMugError`. Callers
+  that match exhaustively on `SmugMugError` will need to handle the new variants.
+
 ## [0.11.0] - 2026-11-27
 
 - **Breaking:** replaced the unmaintained `chrono` crate with `jiff`. Every date/time field

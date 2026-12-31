@@ -58,4 +58,10 @@ pub enum SmugMugError {
 
     #[error("Failed serializing to JSON: {0}")]
     JsonSerialization(String),
+
+    #[error("Archive checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
+
+    #[error("Archive size mismatch: expected {expected} bytes, got {actual} bytes")]
+    SizeMismatch { expected: u64, actual: u64 },
 }
