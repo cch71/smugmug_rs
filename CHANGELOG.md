@@ -6,6 +6,16 @@ workflow publishes it as the GitHub release notes for the version's tag.
 
 ## [Unreleased]
 
+- Added `v2::upload` (`UploadTarget`, `UploadMetadata`, `UploadRequest`, `UploadedImage`),
+  `Client::upload_bytes`, `Client::upload_stream` and `Client::upload_file` to upload new images
+  and replace existing images through `upload.smugmug.com` with `Content-MD5` and optional
+  metadata headers.
+- **Breaking:** added `ServiceUnavailable`, `UploadDeclined`, `Uncertain` and `InvalidInput`
+  variants to `SmugMugError`, plus `SmugMugError::retry_after_seconds`. Callers that match
+  exhaustively on `SmugMugError` will need to handle the new variants.
+- `Client::post` and `Client::patch` now reject URLs whose origin differs from
+  `https://api.smugmug.com` before signing the request.
+
 ## [0.11.0] - 2026-11-27
 
 - **Breaking:** replaced the unmaintained `chrono` crate with `jiff`. Every date/time field

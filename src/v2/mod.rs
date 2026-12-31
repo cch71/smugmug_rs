@@ -17,6 +17,7 @@ pub mod node;
 pub mod oauth;
 mod parsers;
 pub mod properties;
+pub mod upload;
 pub mod user;
 pub mod video;
 
@@ -29,5 +30,6 @@ pub use image_metadata::*;
 pub use node::*;
 pub use oauth::*;
 pub use properties::*;
+pub use upload::*;
 pub use user::*;
 pub use video::*;
