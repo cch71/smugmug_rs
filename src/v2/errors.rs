@@ -53,9 +53,40 @@ pub enum SmugMugError {
     #[error("API Response is a too many requests error. Retry after {0} seconds")]
     ApiResponseTooManyRequests(u64),
 
+    #[error("API Response is a service unavailable error")]
+    ServiceUnavailable { retry_after: Option<u64> },
+
     #[error("API Response is malformed: {0:?}")]
     ApiResponseMalformed(serde_json::Error),
 
     #[error("Failed serializing to JSON: {0}")]
     JsonSerialization(String),
+
+    #[error("Upload declined ({code:?}): {message}")]
+    UploadDeclined { code: Option<u32>, message: String },
+
+    #[error("Request was sent but SmugMug did not confirm the result: {0}")]
+    Uncertain(String),
+
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
+}
+
+impl SmugMugError {
+    /// Returns the `Retry-After` delay in seconds if SmugMug provided one.
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        match self {
+            Self::ApiResponseTooManyRequests(secs) => Some(*secs),
+            Self::ServiceUnavailable { retry_after } => *retry_after,
+            _ => None,
+        }
+    }
+}
+
+/// Collapses control characters and runs of whitespace into single spaces.
+pub(crate) fn collapse_whitespace(msg: &str) -> String {
+    msg.split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }

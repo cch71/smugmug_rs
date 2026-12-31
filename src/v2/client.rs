@@ -7,6 +7,7 @@
  */
 use crate::v2::errors::SmugMugError;
 use crate::v2::oauth::oauth1_authorization_header;
+use crate::v2::upload::{UploadedImage, parse_upload_response};
 use bytes::Bytes;
 use jiff::{SignedDuration, Timestamp};
 use num_enum::TryFromPrimitive;
@@ -18,6 +19,14 @@ use std::sync::{Arc, RwLock};
 
 // Root SmugMug API
 pub(crate) const API_ORIGIN: &str = "https://api.smugmug.com";
+pub(crate) const UPLOAD_ORIGIN: &str = "https://upload.smugmug.com";
+
+pub(crate) fn retry_after_header(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+}
 
 // Builds a full API url from a uri (which may already carry a query, such as a `Pages.NextPage`
 // uri) and adds any of the given params whose key isn't already in the query.  If a key is
@@ -55,6 +64,13 @@ impl Client {
     pub fn new(creds: Creds) -> Self {
         Self {
             inner: Arc::new(ClientRef::new(creds)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_origins(creds: Creds, api: &str, upload: &str) -> Self {
+        Self {
+            inner: Arc::new(ClientRef::with_origins(creds, api, upload)),
         }
     }
 
@@ -96,6 +112,14 @@ impl Client {
         self.inner.post::<T>(url, data, params).await
     }
 
+    pub(crate) async fn send_upload_request(
+        &self,
+        headers: HeaderMap,
+        body: reqwest::Body,
+    ) -> Result<UploadedImage, SmugMugError> {
+        self.inner.send_upload_request(headers, body).await
+    }
+
     /// Retrieves the last update for the API rate limit information.  This will return none if
     /// a get/post/patch API call hasn't been made yet.
     ///
@@ -116,23 +140,43 @@ impl Client {
 }
 
 // Internal representation of the client
-#[derive(Default)]
 struct ClientRef {
     creds: Creds,
     https_client: reqwest::Client,
+    api_origin_url: url::Url,
+    upload_origin_url: url::Url,
     last_rate_window: RwLock<Arc<RateLimitWindow>>,
+}
+
+impl Default for ClientRef {
+    fn default() -> Self {
+        Self::new(Creds::default())
+    }
 }
 
 impl ClientRef {
     // Creates a new SmugMug client instance from the provided credentials
     fn new(creds: Creds) -> Self {
+        Self::with_origins(creds, API_ORIGIN, UPLOAD_ORIGIN)
+    }
+
+    fn with_origins(creds: Creds, api: &str, upload: &str) -> Self {
         Self {
             creds,
             https_client: reqwest::Client::new(),
-            last_rate_window: RwLock::new(Arc::new(RateLimitWindow {
-                ..Default::default()
-            })),
+            api_origin_url: url::Url::parse(api).expect("valid API origin"),
+            upload_origin_url: url::Url::parse(upload).expect("valid upload origin"),
+            last_rate_window: RwLock::new(Arc::new(RateLimitWindow::default())),
         }
+    }
+
+    fn ensure_write_origin(&self, url: &url::Url, kind: &str) -> Result<(), SmugMugError> {
+        if url.origin() != self.api_origin_url.origin() {
+            return Err(SmugMugError::InvalidInput(format!(
+                "{kind} URL origin does not match configured API origin"
+            )));
+        }
+        Ok(())
     }
 
     // Performs a GET request to the SmugMug API
@@ -210,6 +254,7 @@ impl ClientRef {
         params: Option<&ApiParams<'_>>,
     ) -> Result<Response<T>, SmugMugError> {
         let req_url = self.create_req(url, params)?;
+        self.ensure_write_origin(&req_url, "PATCH")?;
         let auth_header = self.creds.create_oauth1_header("PATCH", &req_url)?;
         let resp = self
             .https_client
@@ -232,6 +277,7 @@ impl ClientRef {
         params: Option<&ApiParams<'_>>,
     ) -> Result<Response<T>, SmugMugError> {
         let req_url = self.create_req(url, params)?;
+        self.ensure_write_origin(&req_url, "POST")?;
         let auth_header = self.creds.create_oauth1_header("POST", &req_url)?;
         let resp = self
             .https_client
@@ -244,6 +290,30 @@ impl ClientRef {
             .send()
             .await?;
         self.handle_json_response(resp).await
+    }
+
+    async fn send_upload_request(
+        &self,
+        headers: HeaderMap,
+        body: reqwest::Body,
+    ) -> Result<UploadedImage, SmugMugError> {
+        let upload_url = self.upload_origin_url.join("/")?;
+        let auth_header = self.creds.create_oauth1_header("POST", &upload_url)?;
+        let resp = self
+            .https_client
+            .post(upload_url)
+            .headers(headers)
+            .header("Authorization", auth_header)
+            .body(body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let resp_headers = resp.headers().clone();
+        let resp_body = resp
+            .bytes()
+            .await
+            .map_err(|err| SmugMugError::Uncertain(format!("reading upload response: {err}")))?;
+        parse_upload_response(status, &resp_headers, &resp_body)
     }
 
     // Parse the rate limit headers that are returned.
@@ -270,13 +340,17 @@ impl ClientRef {
         resp: &ReqwestResponse,
         rate_limit: Option<&RateLimitWindow>,
     ) -> Result<(), SmugMugError> {
-        let _ = resp.error_for_status_ref().map_err(|v| {
-            match rate_limit.and_then(|v| v.retry_after_seconds()) {
-                Some(retry_after) if resp.status().as_u16() == 429 => {
-                    SmugMugError::ApiResponseTooManyRequests(retry_after)
-                }
-                _ => SmugMugError::from(v),
-            }
+        let retry_after = rate_limit
+            .and_then(|v| v.retry_after_seconds())
+            .or_else(|| retry_after_header(resp.headers()));
+        let status = resp.status().as_u16();
+        let _ = resp.error_for_status_ref().map_err(|v| match status {
+            429 => match retry_after {
+                Some(secs) => SmugMugError::ApiResponseTooManyRequests(secs),
+                None => SmugMugError::from(v),
+            },
+            503 => SmugMugError::ServiceUnavailable { retry_after },
+            _ => SmugMugError::from(v),
         })?;
         Ok(())
     }
@@ -395,9 +469,7 @@ impl RateLimitWindow {
     fn from_reqwest_headers(timestamp: Timestamp, headers: &HeaderMap) -> Self {
         // Parse the headers fully per call since we are rate limited and taking time to parse
         // is potentially better than storing raw and performance of parsing on call.
-        let retry_after_seconds = headers
-            .get("retry-after")
-            .and_then(|v| v.to_str().map_or(None, |v| v.parse().ok()));
+        let retry_after_seconds = retry_after_header(headers);
 
         let num_remaining_requests = headers
             .get("x-ratelimit-remaining")
@@ -676,5 +748,26 @@ mod tests {
                 ("_verbosity".to_string(), "1".to_string())
             ]
         );
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[tokio::test]
+    async fn writes_refuse_off_origin_urls_before_sending() {
+        let client = Client::new(Creds::from_tokens(
+            "ckey",
+            Some("csec"),
+            Some("atok"),
+            Some("asec"),
+        ));
+        for res in [
+            client
+                .post::<serde_json::Value>("https://example.invalid/steal", b"{}".to_vec(), None)
+                .await,
+            client
+                .patch::<serde_json::Value>("https://example.invalid/steal", b"{}".to_vec(), None)
+                .await,
+        ] {
+            assert!(matches!(res.err().unwrap(), SmugMugError::InvalidInput(_)));
+        }
     }
 }
