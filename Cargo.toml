@@ -61,7 +61,7 @@ env_logger = "0.11"
 
 # The live API tests and examples use a multi-threaded runtime, which tokio doesn't support on WASM
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dev-dependencies]
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net"] }
 
 
 [build-dependencies]
