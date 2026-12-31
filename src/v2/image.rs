@@ -17,6 +17,15 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
+/// Verified size and checksum of a streamed archive download.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadedArchive {
+    /// Total bytes written.
+    pub bytes: u64,
+    /// Lowercase hexadecimal MD5 digest of the downloaded bytes.
+    pub md5: String,
+}
+
 /// Holds information returned from the AlbumImage/Image API.
 ///
 /// See [SmugMug API Docs](https://api.smugmug.com/api/v2/doc/reference/image.html) for more
@@ -281,6 +290,81 @@ impl Image {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Image {
+    /// Streams the image's archive into `writer`, checking [`Self::archived_size`] and
+    /// [`Self::archived_md5`] when present on this image.
+    ///
+    /// Verification only checks fields that are `Some` on `self`. If a transfer or verification
+    /// check fails, bytes may already have been written to `writer`, so callers writing to disk
+    /// should target a temporary file and rename it on success.
+    pub async fn download_archive_to_writer_with_client<W>(
+        &self,
+        client: Client,
+        writer: &mut W,
+    ) -> Result<DownloadedArchive, SmugMugError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+
+        let archived_uri = self.archived_uri.as_ref().ok_or_else(|| {
+            SmugMugError::ImageArchiveNotFound(self.file_name.clone(), self.image_key.clone())
+        })?;
+        let mut stream = client.get_binary_stream(archived_uri, None).await?;
+        let mut hasher = md5::Context::new();
+        let mut bytes: u64 = 0;
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            hasher.consume(&chunk);
+            writer.write_all(&chunk).await?;
+            bytes += chunk.len() as u64;
+        }
+        writer.flush().await?;
+
+        if let Some(expected) = self.archived_size
+            && bytes != expected
+        {
+            return Err(SmugMugError::SizeMismatch {
+                expected,
+                actual: bytes,
+            });
+        }
+
+        let actual_md5 = format!("{:x}", hasher.finalize());
+        if let Some(expected) = self.archived_md5.as_deref()
+            && !actual_md5.eq_ignore_ascii_case(expected)
+        {
+            return Err(SmugMugError::ChecksumMismatch {
+                expected: expected.to_string(),
+                actual: actual_md5,
+            });
+        }
+
+        Ok(DownloadedArchive {
+            bytes,
+            md5: actual_md5,
+        })
+    }
+
+    /// Streams the image's archive into `writer` using the internal client.
+    ///
+    /// See [`Self::download_archive_to_writer_with_client`] for verification and partial-write
+    /// semantics.
+    pub async fn download_archive_to_writer<W>(
+        &self,
+        writer: &mut W,
+    ) -> Result<DownloadedArchive, SmugMugError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        self.download_archive_to_writer_with_client(self.client()?, writer)
+            .await
+    }
+}
+
 impl PartialEq for Image {
     fn eq(&self, other: &Self) -> bool {
         self.image_key == other.image_key
@@ -411,5 +495,79 @@ mod tests {
         image.uri = "/api/v2/image/other".to_string();
         image.serial = Some(3);
         assert_eq!(image.key_with_serial(), "Mzf2k5x-3");
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[tokio::test]
+    async fn download_archive_to_writer_verifies_size_md5_and_requires_2xx() {
+        use crate::v2::Creds;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = b"original-raw-image-payload-bytes".to_vec();
+        let good_md5 = format!("{:x}", md5::compute(&payload));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_bg = payload.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let head = std::str::from_utf8(&buf[..n]).unwrap();
+                let target = head.split_whitespace().nth(1).unwrap();
+                let resp = if target.starts_with("/redirect-no-loc") {
+                    b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                } else {
+                    let mut r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_bg.len()
+                    )
+                    .into_bytes();
+                    r.extend_from_slice(&body_bg);
+                    r
+                };
+                let _ = stream.write_all(&resp).await;
+            }
+        });
+
+        let client = Client::new(Creds::from_tokens("ckey", None, None, None));
+        let mut image: Image = serde_json::from_value(old_image_json()).unwrap();
+        image.client = Some(client);
+        image.archived_uri = Some(format!("http://{addr}/archive.jpg"));
+        image.archived_size = Some(payload.len() as u64);
+        image.archived_md5 = Some(good_md5.clone());
+
+        let mut out = Vec::new();
+        let dl = image.download_archive_to_writer(&mut out).await.unwrap();
+        assert_eq!(out, payload);
+        assert_eq!(dl.bytes, payload.len() as u64);
+        assert_eq!(dl.md5, good_md5);
+
+        image.archived_md5 = Some("00000000000000000000000000000000".into());
+        let err = image
+            .download_archive_to_writer(&mut Vec::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SmugMugError::ChecksumMismatch { .. }));
+
+        image.archived_md5 = Some(good_md5);
+        image.archived_size = Some(payload.len() as u64 + 1);
+        let err = image
+            .download_archive_to_writer(&mut Vec::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SmugMugError::SizeMismatch { .. }));
+
+        image.archived_uri = Some(format!("http://{addr}/redirect-no-loc"));
+        image.archived_size = None;
+        image.archived_md5 = None;
+        let err = image
+            .download_archive_to_writer(&mut Vec::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SmugMugError::ApiResponse(302, _)));
+
+        server.await.unwrap();
     }
 }

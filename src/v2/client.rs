@@ -8,6 +8,7 @@
 use crate::v2::errors::SmugMugError;
 use crate::v2::oauth::oauth1_authorization_header;
 use bytes::Bytes;
+use futures::{Stream, TryStreamExt};
 use jiff::{SignedDuration, Timestamp};
 use num_enum::TryFromPrimitive;
 use reqwest::Response as ReqwestResponse;
@@ -74,6 +75,15 @@ impl Client {
         params: Option<&ApiParams<'_>>,
     ) -> Result<Response<Bytes>, SmugMugError> {
         self.inner.get_binary_data(url, params).await
+    }
+
+    /// Performs a GET request for binary data and streams the response body in chunks.
+    pub async fn get_binary_stream(
+        &self,
+        url: &str,
+        params: Option<&ApiParams<'_>>,
+    ) -> Result<impl Stream<Item = Result<Bytes, SmugMugError>> + use<>, SmugMugError> {
+        self.inner.get_binary_stream(url, params).await
     }
 
     /// Performs a PATCH request to the SmugMug API
@@ -165,16 +175,12 @@ impl ClientRef {
         self.handle_json_response(resp).await
     }
 
-    // Performs a GET request for binary data to the SmugMug API
-    async fn get_binary_data(
+    async fn send_binary_get(
         &self,
         url: &str,
         params: Option<&ApiParams<'_>>,
-    ) -> Result<Response<Bytes>, SmugMugError> {
+    ) -> Result<ReqwestResponse, SmugMugError> {
         let req_url = self.create_req(url, params)?;
-
-        // If we are in read-only mode we have to do this a little different.  Since other functions
-        // require Oauth1 singing, this is only needed for get.
         let resp = if self.creds.are_all_tokens_available() {
             let auth_header = self.creds.create_oauth1_header("GET", &req_url)?;
             self.https_client
@@ -186,13 +192,25 @@ impl ClientRef {
         } else {
             self.https_client.clone().get(req_url).send().await?
         };
-
         // Rate Limits aren't returned for this kind of call
-
-        // Check if the http error code returned was an error
         self.error_on_http_status(&resp, None)?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            return Err(SmugMugError::ApiResponse(
+                u32::from(status),
+                format!("unexpected HTTP status {status}"),
+            ));
+        }
+        Ok(resp)
+    }
 
-        // Pull out the payload
+    // Performs a GET request for binary data to the SmugMug API
+    async fn get_binary_data(
+        &self,
+        url: &str,
+        params: Option<&ApiParams<'_>>,
+    ) -> Result<Response<Bytes>, SmugMugError> {
+        let resp = self.send_binary_get(url, params).await?;
         match resp.bytes().await {
             Ok(body) => Ok(Response {
                 payload: Some(body),
@@ -200,6 +218,16 @@ impl ClientRef {
             }),
             Err(err) => Err(err.into()),
         }
+    }
+
+    // Performs a GET request for binary data and returns a chunk stream
+    async fn get_binary_stream(
+        &self,
+        url: &str,
+        params: Option<&ApiParams<'_>>,
+    ) -> Result<impl Stream<Item = Result<Bytes, SmugMugError>> + use<>, SmugMugError> {
+        let resp = self.send_binary_get(url, params).await?;
+        Ok(resp.bytes_stream().map_err(SmugMugError::from))
     }
 
     // Performs a PATCH request to the SmugMug API
@@ -676,5 +704,18 @@ mod tests {
                 ("_verbosity".to_string(), "1".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn binary_stream_does_not_borrow_inputs() {
+        async fn open_stream(
+            client: Client,
+        ) -> Result<impl Stream<Item = Result<Bytes, SmugMugError>> + 'static, SmugMugError>
+        {
+            let url = String::from("https://api.smugmug.com/archive.jpg");
+            let params = [("_verbosity", "1")];
+            client.get_binary_stream(&url, Some(&params)).await
+        }
+        let _ = open_stream;
     }
 }
